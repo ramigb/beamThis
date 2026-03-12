@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Beam This</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./styles.css" />
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js" defer></script>
+    <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js" defer></script>
+    <script src="./app.js" defer></script>
+  </head>
+  <body>
+    <div class="page-shell">
+      <header class="hero">
+        <p class="eyebrow">Offline-leaning file transfer</p>
+        <h1>Beam This</h1>
+        <p class="hero-copy">
+          Move a file from one device to another by flashing a loop of QR frames on one screen and
+          scanning them with a camera on the other.
+        </p>
+      </header>
+
+      <main class="app-grid">
+        <section class="panel panel-sender" aria-labelledby="sender-title">
+          <div class="panel-header">
+            <div>
+              <p class="panel-kicker">Mode A</p>
+              <h2 id="sender-title">Sender</h2>
+            </div>
+            <span class="status-pill" id="sender-status-pill">Idle</span>
+          </div>
+
+          <div class="stack">
+            <label class="file-picker" for="file-input">
+              <span>Choose a file up to 1 MB</span>
+              <input id="file-input" type="file" />
+            </label>
+
+            <div class="controls-row">
+              <label class="field">
+                <span>Seconds per frame</span>
+                <input id="frame-interval" type="number" min="0.1" step="0.1" value="1" inputmode="decimal" />
+              </label>
+
+              <div class="button-row">
+                <button id="prepare-button" type="button" class="button button-primary">Prepare</button>
+                <button id="play-button" type="button" class="button" disabled>Start loop</button>
+                <button id="stop-button" type="button" class="button button-muted" disabled>Stop</button>
+              </div>
+            </div>
+
+            <div class="stats-card" id="sender-summary">
+              <p>Select a file, then prepare the QR sequence.</p>
+            </div>
+
+            <div class="qr-stage">
+              <div class="qr-meta">
+                <span id="frame-kind">No frame</span>
+                <span id="frame-progress">0 / 0</span>
+              </div>
+              <img id="qr-image" alt="Active QR frame" />
+              <div class="button-row qr-frame-controls">
+                <button id="previous-frame-button" type="button" class="button button-muted" disabled>
+                  Previous frame
+                </button>
+                <button id="next-frame-button" type="button" class="button button-muted" disabled>Next frame</button>
+                <button id="reset-frame-button" type="button" class="button button-muted" disabled>Reset</button>
+              </div>
+            </div>
+
+            <p class="note" id="sender-note">
+              The receiver can start scanning at any point. Header and end frames repeat every loop.
+            </p>
+          </div>
+        </section>
+
+        <section class="panel panel-receiver" aria-labelledby="receiver-title">
+          <div class="panel-header">
+            <div>
+              <p class="panel-kicker">Mode B</p>
+              <h2 id="receiver-title">Receiver</h2>
+            </div>
+            <span class="status-pill" id="receiver-status-pill">Waiting</span>
+          </div>
+
+          <div class="stack">
+            <div class="button-row">
+              <button id="camera-button" type="button" class="button button-primary">Start camera</button>
+              <button id="stop-camera-button" type="button" class="button button-muted" disabled>Stop camera</button>
+              <button id="reset-button" type="button" class="button">Reset</button>
+            </div>
+
+            <div class="video-shell">
+              <video id="camera-video" playsinline muted></video>
+              <div class="scan-overlay"></div>
+            </div>
+
+            <div class="stats-card" id="receiver-summary">
+              <p>Grant camera access and point the device at the sender’s screen.</p>
+            </div>
+
+            <div class="progress-block">
+              <div class="progress-meta">
+                <span id="progress-label">No active session</span>
+                <span id="progress-count">0%</span>
+              </div>
+              <div class="progress-track" aria-hidden="true">
+                <div class="progress-bar" id="progress-bar"></div>
+              </div>
+            </div>
+
+            <a id="download-link" class="button button-primary button-download hidden" download>
+              Download rebuilt file
+            </a>
+
+            <p class="note" id="receiver-note">
+              For the most reliable scan, keep both screens bright and steady.
+            </p>
+          </div>
+
+          <canvas id="scan-canvas" class="hidden" aria-hidden="true"></canvas>
+        </section>
+      </main>
+    </div>
+  </body>
+</html>

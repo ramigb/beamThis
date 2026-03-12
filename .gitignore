@@ -1,0 +1,6 @@
+# OS / editor noise
+.DS_Store
+Thumbs.db
+
+# Local server / tooling artifacts
+*.log

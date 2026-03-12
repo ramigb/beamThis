@@ -1,6 +1,7 @@
 const MAX_FILE_BYTES = 1024 * 1024;
 const DEFAULT_CHUNK_BYTES = 700;
 const DEFAULT_FRAME_INTERVAL_MS = 1000;
+const SCAN_UI_REFRESH_MS = 250;
 const LIBRARIES = [
   { name: "qrcode-generator", check: () => typeof window.qrcode === "function" },
   { name: "jsQR", check: () => typeof window.jsQR === "function" },
@@ -31,8 +32,17 @@ const receiver = {
   chunkChecksums: new Map(),
   duplicateCount: 0,
   rejectedCount: 0,
+  ignoredFrameCount: 0,
   objectUrl: null,
   lastSummary: "",
+  scanAttempts: 0,
+  decodedFrameCount: 0,
+  acceptedFrameCount: 0,
+  lastDecoder: "Camera offline",
+  finalizeState: "idle",
+  finalizeDetail: "Waiting for enough chunks to rebuild the file.",
+  finalizeBusy: false,
+  lastUiRefreshAt: 0,
 };
 
 const elements = {};
@@ -41,6 +51,7 @@ document.addEventListener("DOMContentLoaded", init);
 
 function init() {
   captureElements();
+  setActiveTab("sending");
   elements.frameInterval.value = formatFrameIntervalSeconds(sender.intervalMs);
   updateSenderPlaybackControls();
   bindEvents();
@@ -49,14 +60,19 @@ function init() {
     setReceiverNote("External QR libraries failed to load. The receiver cannot decode frames yet.");
     setSenderStatus("Libraries missing");
     setReceiverStatus("Libraries missing");
+    updateReceiverDiagnostics(true);
     return;
   }
 
   setReceiverSummary(getReceiverIdleSummary());
   setReceiverNote(getReceiverIdleNote());
+  updateReceiverDiagnostics(true);
 }
 
 function captureElements() {
+  elements.tabButtons = Array.from(document.querySelectorAll("[data-tab-target]"));
+  elements.tabPanels = Array.from(document.querySelectorAll("[data-tab-panel]"));
+
   elements.fileInput = document.querySelector("#file-input");
   elements.frameInterval = document.querySelector("#frame-interval");
   elements.prepareButton = document.querySelector("#prepare-button");
@@ -84,9 +100,31 @@ function captureElements() {
   elements.progressBar = document.querySelector("#progress-bar");
   elements.downloadLink = document.querySelector("#download-link");
   elements.receiverNote = document.querySelector("#receiver-note");
+  elements.scanDetailValue = document.querySelector("#scan-detail-value");
+  elements.scanDetailCopy = document.querySelector("#scan-detail-copy");
+  elements.sessionDetailValue = document.querySelector("#session-detail-value");
+  elements.sessionDetailCopy = document.querySelector("#session-detail-copy");
+  elements.chunkDetailValue = document.querySelector("#chunk-detail-value");
+  elements.chunkDetailCopy = document.querySelector("#chunk-detail-copy");
+  elements.verificationDetailValue = document.querySelector("#verification-detail-value");
+  elements.verificationDetailCopy = document.querySelector("#verification-detail-copy");
+  elements.scanStageBadge = document.querySelector("#scan-stage-badge");
+  elements.scanStageCopy = document.querySelector("#scan-stage-copy");
+  elements.headerStageBadge = document.querySelector("#header-stage-badge");
+  elements.headerStageCopy = document.querySelector("#header-stage-copy");
+  elements.chunkStageBadge = document.querySelector("#chunk-stage-badge");
+  elements.chunkStageCopy = document.querySelector("#chunk-stage-copy");
+  elements.verifyStageBadge = document.querySelector("#verify-stage-badge");
+  elements.verifyStageCopy = document.querySelector("#verify-stage-copy");
 }
 
 function bindEvents() {
+  elements.tabButtons.forEach((button) => {
+    button.addEventListener("click", () => {
+      setActiveTab(button.dataset.tabTarget);
+    });
+  });
+
   elements.prepareButton.addEventListener("click", prepareSender);
   elements.playButton.addEventListener("click", startPlayback);
   elements.stopButton.addEventListener("click", stopPlayback);
@@ -99,6 +137,18 @@ function bindEvents() {
   elements.cameraButton.addEventListener("click", startReceiverCamera);
   elements.stopCameraButton.addEventListener("click", stopReceiverCamera);
   elements.resetButton.addEventListener("click", resetReceiverState);
+}
+
+function setActiveTab(tabName) {
+  elements.tabButtons.forEach((button) => {
+    const isActive = button.dataset.tabTarget === tabName;
+    button.classList.toggle("is-active", isActive);
+    button.setAttribute("aria-selected", String(isActive));
+  });
+
+  elements.tabPanels.forEach((panel) => {
+    panel.classList.toggle("is-active", panel.dataset.tabPanel === tabName);
+  });
 }
 
 function librariesReady() {
@@ -392,6 +442,7 @@ async function startReceiverCamera() {
   if (!librariesReady()) {
     setReceiverStatus("Libraries missing");
     setReceiverSummary("Cannot start scanning because QR decoding libraries are not available.");
+    updateReceiverDiagnostics(true);
     return;
   }
 
@@ -399,10 +450,12 @@ async function startReceiverCamera() {
     setReceiverStatus("Unsupported");
     setReceiverSummary(getUnsupportedCameraSummary());
     setReceiverNote(getReceiverIdleNote());
+    updateReceiverDiagnostics(true);
     return;
   }
 
   try {
+    receiver.lastDecoder = "Starting camera";
     const stream = await navigator.mediaDevices.getUserMedia({
       video: {
         facingMode: { ideal: "environment" },
@@ -419,14 +472,23 @@ async function startReceiverCamera() {
     elements.cameraButton.disabled = true;
     elements.stopCameraButton.disabled = false;
     setReceiverStatus("Scanning");
-    setReceiverSummary("Camera live. Point it at the sender screen and hold both devices steady.");
-    setReceiverNote("The receiver locks onto the first valid session it sees and ignores other QR streams.");
+    receiver.lastDecoder = "Scanning live video";
+    receiver.lastUiRefreshAt = 0;
+    if (receiver.activeSessionId || receiver.chunks.size || receiver.header) {
+      updateReceiverSummary();
+    } else {
+      setReceiverSummary("Camera live. Point it at the sender screen and hold both devices steady.");
+      setReceiverNote("The receiver locks onto the first valid session it sees and ignores other QR streams.");
+    }
+    updateReceiverDiagnostics(true);
     scheduleScan();
   } catch (error) {
     setReceiverStatus("Camera blocked");
     const message = error instanceof Error ? error.message : String(error);
     setReceiverSummary(`The camera could not be started. ${message} ${getCameraFailureHelp()}`.trim());
     setReceiverNote(getReceiverIdleNote());
+    receiver.lastDecoder = "Camera unavailable";
+    updateReceiverDiagnostics(true);
   }
 }
 
@@ -451,6 +513,12 @@ function stopReceiverCamera() {
   } else {
     setReceiverStatus("Paused");
   }
+
+  if (!receiver.stream && receiver.finalizeState !== "verified") {
+    receiver.lastDecoder = receiver.chunks.size ? "Camera paused" : "Camera offline";
+  }
+
+  updateReceiverDiagnostics(true);
 }
 
 function scheduleScan() {
@@ -474,6 +542,8 @@ async function scanLoop() {
     const decodedText = await decodeQrFrame();
     if (decodedText) {
       handleDecodedFrame(decodedText);
+    } else {
+      maybeRefreshReceiverDiagnostics();
     }
   } finally {
     receiver.scanBusy = false;
@@ -497,6 +567,8 @@ async function decodeQrFrame() {
   canvas.height = height;
   const context = canvas.getContext("2d", { willReadFrequently: true });
   context.drawImage(video, 0, 0, width, height);
+  receiver.scanAttempts += 1;
+  receiver.lastDecoder = "Sampling live frames";
 
   if ("BarcodeDetector" in window) {
     try {
@@ -505,6 +577,9 @@ async function decodeQrFrame() {
       }
       const barcodes = await decodeQrFrame.detector.detect(canvas);
       if (barcodes[0]?.rawValue) {
+        receiver.decodedFrameCount += 1;
+        receiver.lastDecoder = "BarcodeDetector matched";
+        maybeRefreshReceiverDiagnostics(true);
         return barcodes[0].rawValue;
       }
     } catch (error) {
@@ -517,12 +592,22 @@ async function decodeQrFrame() {
     inversionAttempts: "dontInvert",
   });
 
-  return code?.data || null;
+  if (code?.data) {
+    receiver.decodedFrameCount += 1;
+    receiver.lastDecoder = "jsQR matched";
+    maybeRefreshReceiverDiagnostics(true);
+    return code.data;
+  }
+
+  return null;
 }
 
 function handleDecodedFrame(decodedText) {
   const parsed = parseFrame(decodedText);
   if (!parsed) {
+    receiver.ignoredFrameCount += 1;
+    receiver.lastDecoder = "Non-Beam QR ignored";
+    updateReceiverDiagnostics(true);
     return;
   }
 
@@ -532,13 +617,17 @@ function handleDecodedFrame(decodedText) {
 
   if (receiver.activeSessionId !== parsed.sessionId) {
     receiver.rejectedCount += 1;
+    receiver.lastDecoder = "Foreign session ignored";
     updateReceiverSummary();
     return;
   }
 
+  receiver.acceptedFrameCount += 1;
+
   if (parsed.type === "header") {
     receiver.header = parsed.header;
     receiver.expectedChunks = parsed.header.totalChunks;
+    receiver.lastDecoder = "Header accepted";
     updateReceiverSummary();
     void maybeFinalizeTransfer();
     return;
@@ -547,6 +636,7 @@ function handleDecodedFrame(decodedText) {
   if (parsed.type === "content") {
     if (receiver.expectedChunks !== null && parsed.totalChunks !== receiver.expectedChunks) {
       receiver.rejectedCount += 1;
+      receiver.lastDecoder = "Inconsistent chunk count ignored";
       updateReceiverSummary();
       return;
     }
@@ -556,18 +646,21 @@ function handleDecodedFrame(decodedText) {
     const existingChecksum = receiver.chunkChecksums.get(parsed.index);
     if (existingChecksum === parsed.checksum) {
       receiver.duplicateCount += 1;
+      receiver.lastDecoder = "Duplicate chunk ignored";
       updateReceiverSummary();
       return;
     }
 
     receiver.chunkChecksums.set(parsed.index, parsed.checksum);
     receiver.chunks.set(parsed.index, parsed.bytes);
+    receiver.lastDecoder = `Stored chunk ${parsed.index + 1}`;
     updateReceiverSummary();
     void maybeFinalizeTransfer();
     return;
   }
 
   if (parsed.type === "end") {
+    receiver.lastDecoder = "End frame seen";
     updateReceiverSummary();
   }
 }
@@ -650,6 +743,10 @@ async function maybeFinalizeTransfer() {
     return;
   }
 
+  if (receiver.finalizeBusy || receiver.finalizeState === "verified" || receiver.finalizeState === "failed") {
+    return;
+  }
+
   if (receiver.chunks.size !== receiver.expectedChunks) {
     return;
   }
@@ -663,30 +760,53 @@ async function maybeFinalizeTransfer() {
     orderedChunks.push(chunk);
   }
 
-  const bytes = mergeChunks(orderedChunks, receiver.header.size);
-  const sha256 = await digestSha256Hex(bytes);
+  receiver.finalizeBusy = true;
 
-  if (sha256 !== receiver.header.sha256) {
-    setReceiverStatus("Checksum failed");
-    setReceiverSummary("All chunks were seen, but the rebuilt file hash did not match the sender hash. Reset and rescan.");
-    return;
+  try {
+    receiver.finalizeState = "assembling";
+    receiver.finalizeDetail = `All ${receiver.expectedChunks} chunks captured. Rebuilding "${receiver.header.fileName}".`;
+    updateReceiverSummary();
+
+    const bytes = mergeChunks(orderedChunks, receiver.header.size);
+    receiver.finalizeState = "hashing";
+    receiver.finalizeDetail = `Byte stream rebuilt. Calculating SHA-256 for "${receiver.header.fileName}".`;
+    updateReceiverSummary();
+    const sha256 = await digestSha256Hex(bytes);
+
+    if (sha256 !== receiver.header.sha256) {
+      receiver.finalizeState = "failed";
+      receiver.finalizeDetail = "The rebuilt file hash did not match the sender hash.";
+      setReceiverStatus("Checksum failed");
+      setReceiverSummary("All chunks were seen, but the rebuilt file hash did not match the sender hash. Reset and rescan.");
+      setReceiverNote("A frame was likely misread in motion or glare. Reset the receiver and scan the loop again.");
+      receiver.lastSummary = elements.receiverSummary.textContent || "";
+      updateReceiverDiagnostics(true);
+      return;
+    }
+
+    if (receiver.objectUrl) {
+      URL.revokeObjectURL(receiver.objectUrl);
+    }
+
+    const blob = new Blob([bytes], { type: receiver.header.mimeType });
+    receiver.objectUrl = URL.createObjectURL(blob);
+    elements.downloadLink.href = receiver.objectUrl;
+    elements.downloadLink.download = receiver.header.fileName;
+    elements.downloadLink.classList.remove("hidden");
+    receiver.finalizeState = "verified";
+    receiver.finalizeDetail = `SHA-256 matched. "${receiver.header.fileName}" is ready to download.`;
+    setReceiverStatus("Ready");
+    setReceiverSummary(
+      `Transfer complete. Rebuilt "${receiver.header.fileName}" (${formatBytes(receiver.header.size)}) with a verified SHA-256 hash.`
+    );
+    receiver.lastSummary = elements.receiverSummary.textContent || "";
+    setReceiverNote("Download is ready. The receiver can be reset to scan another transfer.");
+    setReceiverProgress(100, receiver.expectedChunks, receiver.expectedChunks);
+    updateReceiverDiagnostics(true);
+    stopReceiverCamera();
+  } finally {
+    receiver.finalizeBusy = false;
   }
-
-  if (receiver.objectUrl) {
-    URL.revokeObjectURL(receiver.objectUrl);
-  }
-
-  const blob = new Blob([bytes], { type: receiver.header.mimeType });
-  receiver.objectUrl = URL.createObjectURL(blob);
-  elements.downloadLink.href = receiver.objectUrl;
-  elements.downloadLink.download = receiver.header.fileName;
-  elements.downloadLink.classList.remove("hidden");
-  setReceiverStatus("Ready");
-  setReceiverSummary(
-    `Transfer complete. Rebuilt "${receiver.header.fileName}" (${formatBytes(receiver.header.size)}) with a verified SHA-256 hash.`
-  );
-  setReceiverProgress(100, receiver.expectedChunks, receiver.expectedChunks);
-  stopReceiverCamera();
 }
 
 function resetReceiverState() {
@@ -699,7 +819,16 @@ function resetReceiverState() {
   receiver.chunkChecksums.clear();
   receiver.duplicateCount = 0;
   receiver.rejectedCount = 0;
+  receiver.ignoredFrameCount = 0;
   receiver.lastSummary = "";
+  receiver.scanAttempts = 0;
+  receiver.decodedFrameCount = 0;
+  receiver.acceptedFrameCount = 0;
+  receiver.lastDecoder = "Camera offline";
+  receiver.finalizeState = "idle";
+  receiver.finalizeDetail = "Waiting for enough chunks to rebuild the file.";
+  receiver.finalizeBusy = false;
+  receiver.lastUiRefreshAt = 0;
 
   if (receiver.objectUrl) {
     URL.revokeObjectURL(receiver.objectUrl);
@@ -712,6 +841,7 @@ function resetReceiverState() {
   setReceiverSummary(getReceiverIdleSummary());
   setReceiverNote(getReceiverIdleNote());
   setReceiverProgress(0, 0, null);
+  updateReceiverDiagnostics(true);
 }
 
 function updateReceiverSummary() {
@@ -723,11 +853,27 @@ function updateReceiverSummary() {
 
   let summary = "";
   if (!receiver.activeSessionId) {
+    receiver.finalizeDetail = "Waiting for the first valid Beam This frame.";
     summary = "Camera live. Waiting for the first valid Beam This frame.";
+    setReceiverNote("The receiver is sampling the camera feed and will lock onto the first valid session it sees.");
   } else if (!receiver.header) {
+    receiver.finalizeDetail = "Session locked. Waiting for the header frame before verification can be prepared.";
     summary = `Locked to session ${receiver.activeSessionId}. Captured ${captured}${expected ? ` / ${expected}` : ""} content chunks and waiting for the header frame.`;
+    setReceiverNote("Keep scanning. The header frame carries the file name, size, and hash needed to finish the transfer.");
+  } else if (receiver.finalizeState === "assembling" || receiver.finalizeState === "hashing") {
+    summary = receiver.finalizeDetail;
+    setReceiverNote("All unique chunks are present. Hold steady while the receiver rebuilds and verifies the file.");
   } else {
     summary = `Receiving "${receiver.header.fileName}". Captured ${captured} of ${receiver.header.totalChunks} chunks. Duplicates ignored: ${receiver.duplicateCount}.`;
+    const remaining = Math.max(receiver.header.totalChunks - captured, 0);
+    receiver.finalizeDetail = remaining
+      ? `${remaining} more unique chunk${remaining === 1 ? "" : "s"} required before rebuild and hash verification can begin.`
+      : "All chunks captured. Verification is starting.";
+    setReceiverNote(
+      remaining
+        ? `${remaining} unique chunk${remaining === 1 ? "" : "s"} remaining before verification can begin.`
+        : "All chunks captured. Verification is starting."
+    );
   }
 
   if (receiver.rejectedCount > 0) {
@@ -738,11 +884,219 @@ function updateReceiverSummary() {
     receiver.lastSummary = summary;
     setReceiverSummary(summary);
   }
+
+  updateReceiverDiagnostics(true);
+}
+
+function maybeRefreshReceiverDiagnostics(force = false) {
+  const now = performance.now();
+  if (!force && now - receiver.lastUiRefreshAt < SCAN_UI_REFRESH_MS) {
+    return;
+  }
+
+  receiver.lastUiRefreshAt = now;
+  updateReceiverDiagnostics();
+}
+
+function updateReceiverDiagnostics() {
+  const captured = receiver.chunks.size;
+  const expected = receiver.expectedChunks;
+  const scanPassLabel = `${receiver.scanAttempts} scan pass${receiver.scanAttempts === 1 ? "" : "es"}`;
+  const decodedLabel = `${receiver.decodedFrameCount} decoded QR frame${receiver.decodedFrameCount === 1 ? "" : "s"}`;
+  const acceptedLabel = `${receiver.acceptedFrameCount} accepted Beam This frame${receiver.acceptedFrameCount === 1 ? "" : "s"}`;
+
+  let scanValue = "Camera offline";
+  let scanCopy = "No scan passes yet.";
+  if (receiver.stream) {
+    scanValue = "Camera live";
+    scanCopy = `${scanPassLabel}. ${decodedLabel}. ${acceptedLabel}. Latest activity: ${receiver.lastDecoder}.`;
+  } else if (receiver.scanAttempts) {
+    scanValue = "Camera paused";
+    scanCopy = `${scanPassLabel} completed before pause. ${decodedLabel}. ${acceptedLabel}. Latest activity: ${receiver.lastDecoder}.`;
+  }
+
+  let sessionValue = "Waiting for session";
+  let sessionCopy = "The receiver will lock onto the first valid stream it sees.";
+  if (receiver.activeSessionId && !receiver.header) {
+    sessionValue = `Session ${receiver.activeSessionId}`;
+    sessionCopy = "Session locked. Waiting for the header frame with file metadata and final hash.";
+  } else if (receiver.header) {
+    sessionValue = `Session ${receiver.activeSessionId}`;
+    sessionCopy = `${receiver.header.fileName} • ${formatBytes(receiver.header.size)} • ${receiver.header.totalChunks} chunks expected.`;
+  }
+
+  let chunkValue = `${captured} unique chunks`;
+  if (expected) {
+    chunkValue = `${captured} / ${expected} stored`;
+  }
+  const chunkCopy = [
+    `${receiver.duplicateCount} duplicate${receiver.duplicateCount === 1 ? "" : "s"} ignored`,
+    `${receiver.rejectedCount} foreign/inconsistent frame${receiver.rejectedCount === 1 ? "" : "s"}`,
+    `${receiver.ignoredFrameCount} non-Beam QR code${receiver.ignoredFrameCount === 1 ? "" : "s"}`,
+  ].join(" • ");
+
+  const verificationDetail = getReceiverVerificationDetail();
+
+  elements.scanDetailValue.textContent = scanValue;
+  elements.scanDetailCopy.textContent = scanCopy;
+  elements.sessionDetailValue.textContent = sessionValue;
+  elements.sessionDetailCopy.textContent = sessionCopy;
+  elements.chunkDetailValue.textContent = chunkValue;
+  elements.chunkDetailCopy.textContent = chunkCopy;
+  elements.verificationDetailValue.textContent = verificationDetail.value;
+  elements.verificationDetailCopy.textContent = verificationDetail.copy;
+
+  if (!receiver.stream && !receiver.scanAttempts) {
+    setReceiverStage(elements.scanStageBadge, elements.scanStageCopy, "Idle", "idle", "Start the camera to begin sampling live frames.");
+  } else if (receiver.stream) {
+    setReceiverStage(
+      elements.scanStageBadge,
+      elements.scanStageCopy,
+      "Scanning",
+      "active",
+      `${scanPassLabel} completed so far. ${decodedLabel}. ${acceptedLabel}. Latest activity: ${receiver.lastDecoder}.`
+    );
+  } else {
+    setReceiverStage(
+      elements.scanStageBadge,
+      elements.scanStageCopy,
+      "Paused",
+      "active",
+      `${scanPassLabel} completed before the camera stopped. ${acceptedLabel}. Latest activity: ${receiver.lastDecoder}.`
+    );
+  }
+
+  if (!receiver.activeSessionId) {
+    setReceiverStage(
+      elements.headerStageBadge,
+      elements.headerStageCopy,
+      "Waiting",
+      "idle",
+      "No valid Beam This frame has been accepted yet."
+    );
+  } else if (!receiver.header) {
+    setReceiverStage(
+      elements.headerStageBadge,
+      elements.headerStageCopy,
+      "Locked",
+      "active",
+      `Locked to session ${receiver.activeSessionId}. Waiting for the header frame to reveal file metadata.`
+    );
+  } else {
+    setReceiverStage(
+      elements.headerStageBadge,
+      elements.headerStageCopy,
+      "Ready",
+      "done",
+      `Header accepted for "${receiver.header.fileName}" with ${receiver.header.totalChunks} expected chunk${receiver.header.totalChunks === 1 ? "" : "s"}.`
+    );
+  }
+
+  if (!expected) {
+    setReceiverStage(
+      elements.chunkStageBadge,
+      elements.chunkStageCopy,
+      "Waiting",
+      "idle",
+      "Chunk storage begins as soon as content frames appear and the total can be trusted."
+    );
+  } else if (captured < expected) {
+    setReceiverStage(
+      elements.chunkStageBadge,
+      elements.chunkStageCopy,
+      "Collecting",
+      "active",
+      `${captured} of ${expected} unique chunks stored. ${receiver.duplicateCount} duplicates ignored so far.`
+    );
+  } else {
+    setReceiverStage(
+      elements.chunkStageBadge,
+      elements.chunkStageCopy,
+      "Complete",
+      "done",
+      `All ${expected} unique chunks are stored and ready for rebuild.`
+    );
+  }
+
+  if (verificationDetail.stageState === "done") {
+    setReceiverStage(elements.verifyStageBadge, elements.verifyStageCopy, verificationDetail.badge, "done", verificationDetail.copy);
+  } else if (verificationDetail.stageState === "error") {
+    setReceiverStage(elements.verifyStageBadge, elements.verifyStageCopy, verificationDetail.badge, "error", verificationDetail.copy);
+  } else if (verificationDetail.stageState === "active") {
+    setReceiverStage(elements.verifyStageBadge, elements.verifyStageCopy, verificationDetail.badge, "active", verificationDetail.copy);
+  } else {
+    setReceiverStage(elements.verifyStageBadge, elements.verifyStageCopy, verificationDetail.badge, "idle", verificationDetail.copy);
+  }
+}
+
+function getReceiverVerificationDetail() {
+  switch (receiver.finalizeState) {
+    case "assembling":
+      return {
+        value: "Rebuilding file",
+        copy: receiver.finalizeDetail,
+        badge: "Rebuilding",
+        stageState: "active",
+      };
+    case "hashing":
+      return {
+        value: "Checking SHA-256",
+        copy: receiver.finalizeDetail,
+        badge: "Hashing",
+        stageState: "active",
+      };
+    case "verified":
+      return {
+        value: "Verification passed",
+        copy: receiver.finalizeDetail,
+        badge: "Verified",
+        stageState: "done",
+      };
+    case "failed":
+      return {
+        value: "Verification failed",
+        copy: receiver.finalizeDetail,
+        badge: "Failed",
+        stageState: "error",
+      };
+    default:
+      if (!receiver.header) {
+        return {
+          value: "Waiting to rebuild",
+          copy: "The receiver needs the header and every unique chunk before integrity checks can begin.",
+          badge: "Pending",
+          stageState: "idle",
+        };
+      }
+
+      return {
+        value: "Waiting for final chunk",
+        copy: receiver.finalizeDetail,
+        badge: "Pending",
+        stageState: "idle",
+      };
+  }
+}
+
+function setReceiverStage(badgeElement, copyElement, badgeText, state, copyText) {
+  badgeElement.textContent = badgeText;
+  if (state === "idle") {
+    badgeElement.removeAttribute("data-stage-state");
+  } else {
+    badgeElement.dataset.stageState = state;
+  }
+  copyElement.textContent = copyText;
 }
 
 function setReceiverProgress(percentage, captured, expected) {
   elements.progressBar.style.width = `${Math.max(0, Math.min(100, percentage))}%`;
   if (expected === null) {
+    if (receiver.activeSessionId) {
+      elements.progressLabel.textContent = `${captured} unique chunks`;
+      elements.progressCount.textContent = "Header pending";
+      return;
+    }
+
     elements.progressLabel.textContent = "No active session";
     elements.progressCount.textContent = "0%";
     return;

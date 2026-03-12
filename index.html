@@ -26,8 +26,36 @@
         </p>
       </header>
 
-      <main class="app-grid">
-        <section class="panel panel-sender" aria-labelledby="sender-title">
+      <nav class="mode-tabs" aria-label="Transfer mode">
+        <button
+          type="button"
+          class="mode-tab is-active"
+          id="sending-tab"
+          data-tab-target="sending"
+          aria-selected="true"
+          aria-controls="sending-panel"
+        >
+          Sending
+        </button>
+        <button
+          type="button"
+          class="mode-tab"
+          id="receiving-tab"
+          data-tab-target="receiving"
+          aria-selected="false"
+          aria-controls="receiving-panel"
+        >
+          Receiving
+        </button>
+      </nav>
+
+      <main class="tab-panels">
+        <section
+          class="panel panel-sender tab-panel is-active"
+          id="sending-panel"
+          data-tab-panel="sending"
+          aria-labelledby="sender-title"
+        >
           <div class="panel-header">
             <div>
               <p class="panel-kicker">Mode A</p>
@@ -80,7 +108,12 @@
           </div>
         </section>
 
-        <section class="panel panel-receiver" aria-labelledby="receiver-title">
+        <section
+          class="panel panel-receiver tab-panel"
+          id="receiving-panel"
+          data-tab-panel="receiving"
+          aria-labelledby="receiver-title"
+        >
           <div class="panel-header">
             <div>
               <p class="panel-kicker">Mode B</p>
@@ -113,6 +146,60 @@
               <div class="progress-track" aria-hidden="true">
                 <div class="progress-bar" id="progress-bar"></div>
               </div>
+            </div>
+
+            <div class="detail-grid" aria-label="Receiver diagnostics">
+              <article class="detail-card">
+                <span class="detail-label">Scan engine</span>
+                <strong class="detail-value" id="scan-detail-value">Camera offline</strong>
+                <p class="detail-copy" id="scan-detail-copy">No scan passes yet.</p>
+              </article>
+              <article class="detail-card">
+                <span class="detail-label">Session lock</span>
+                <strong class="detail-value" id="session-detail-value">Waiting for session</strong>
+                <p class="detail-copy" id="session-detail-copy">The receiver will lock onto the first valid stream it sees.</p>
+              </article>
+              <article class="detail-card">
+                <span class="detail-label">Chunk capture</span>
+                <strong class="detail-value" id="chunk-detail-value">0 unique chunks</strong>
+                <p class="detail-copy" id="chunk-detail-copy">Duplicates and foreign sessions are ignored.</p>
+              </article>
+              <article class="detail-card">
+                <span class="detail-label">Verification</span>
+                <strong class="detail-value" id="verification-detail-value">Waiting to rebuild</strong>
+                <p class="detail-copy" id="verification-detail-copy">The file is verified only after every chunk is present.</p>
+              </article>
+            </div>
+
+            <div class="receiver-stage-list" aria-label="Receiver stages">
+              <article class="receiver-stage" id="scan-stage">
+                <div>
+                  <p class="stage-title">1. Scan QR frames</p>
+                  <p class="stage-copy" id="scan-stage-copy">Start the camera to begin sampling live frames.</p>
+                </div>
+                <span class="stage-badge" id="scan-stage-badge">Idle</span>
+              </article>
+              <article class="receiver-stage" id="header-stage">
+                <div>
+                  <p class="stage-title">2. Lock session and header</p>
+                  <p class="stage-copy" id="header-stage-copy">The receiver waits for a Beam This session, then the header metadata.</p>
+                </div>
+                <span class="stage-badge" id="header-stage-badge">Waiting</span>
+              </article>
+              <article class="receiver-stage" id="chunk-stage">
+                <div>
+                  <p class="stage-title">3. Gather unique chunks</p>
+                  <p class="stage-copy" id="chunk-stage-copy">Each new chunk is stored by index until the file can be rebuilt.</p>
+                </div>
+                <span class="stage-badge" id="chunk-stage-badge">Waiting</span>
+              </article>
+              <article class="receiver-stage" id="verify-stage">
+                <div>
+                  <p class="stage-title">4. Rebuild and verify</p>
+                  <p class="stage-copy" id="verify-stage-copy">After all chunks arrive, the receiver reconstructs bytes and checks SHA-256.</p>
+                </div>
+                <span class="stage-badge" id="verify-stage-badge">Pending</span>
+              </article>
             </div>
 
             <a id="download-link" class="button button-primary button-download hidden" download>
